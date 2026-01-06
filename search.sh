@@ -1,122 +1,135 @@
 #!/bin/bash
-# Enhanced search.sh with smart scoring (Integer-based version)
+# search.sh - Smart search with minified content handling
 # Usage: ./search.sh "keyword" [directory]
 
 KEYWORD="${1}"
 SEARCH_ROOT="${2:-.}"
+MAX_RESULTS="${SEARCH_MAX_RESULTS:-1000}"
+MAX_CONTENT_LENGTH="${SEARCH_MAX_CONTENT:-500}"
+MINIFIED_THRESHOLD=1000
 
 if [[ -z "$KEYWORD" ]]; then
     echo "Usage: $0 <keyword> [<directory>]" >&2
     exit 1
 fi
 
-# Weighting factors for scoring (integers only)
-declare -A WEIGHTS=(
-    [exact_match]=10      # Exact case match
-    [variable_assign]=8   # Variable assignment
-    [function_def]=7      # Function definition
-    [comment]=5          # In comments
-    [config_value]=9     # Configuration values
-    [doc_string]=6       # Documentation
-    [import_export]=4    # Import/export statements
-)
-
-echo "["
-first=true
-
-# Main grep with scoring logic
-grep -r -n -i \
+# First pass: Count results
+echo "Counting matches..." >&2
+total_matches=$(grep -r -i \
     --exclude-dir=.git --exclude-dir=node_modules \
     --exclude-dir=__pycache__ --exclude-dir=dist \
     --include="*.js" --include="*.ts" --include="*.py" \
     --include="*.java" --include="*.go" --include="*.rs" \
     --include="*.md" --include="*.txt" --include="*.json" \
     --include="*.yml" --include="*.yaml" --include="*.xml" \
-    "$KEYWORD" "$SEARCH_ROOT" 2>/dev/null | \
+    --include="*.css" --include="*.scss" --include="*.less" \
+    --include="*.html" --include="*.vue" --include="*.jsx" \
+    --include="*.php" --include="*.rb" \
+    -- "$KEYWORD" "$SEARCH_ROOT" 2>/dev/null | wc -l)
+
+echo "Found $total_matches total matches" >&2
+
+if [[ $total_matches -gt $MAX_RESULTS ]]; then
+    echo "ERROR: Too many results ($total_matches > $MAX_RESULTS). Please refine your search." >&2
+    echo "       To override, run: SEARCH_MAX_RESULTS=$((total_matches + 100)) $0 \"$KEYWORD\" \"$SEARCH_ROOT\"" >&2
+    exit 1
+fi
+
+echo "Processing results..." >&2
+echo "["
+first=true
+
+# Use process substitution to avoid pipeline subshell issues
 while IFS=: read -r file line_num content; do
     [[ -z "$file" ]] && continue
-    
-    # Calculate relevance score (integer only)
+
+    if ! [[ "$line_num" =~ ^[0-9]+$ ]]; then
+        continue
+    fi
+
+    # Check if content is minified (avoid local variables)
+    is_minified_val=false
+    processed_content=""
+
+    # Check if line is very long
+    if [[ ${#content} -gt $MINIFIED_THRESHOLD ]]; then
+        # Count spaces (minified code has few spaces)
+        spaces=$(echo "$content" | tr -cd ' ' | wc -c)
+        ratio=$(( (spaces * 100) / ${#content} ))
+        if [[ $ratio -lt 5 ]]; then
+            is_minified_val=true
+        fi
+    fi
+
+    # Extract context around keyword in long lines
+    if [[ ${#content} -le $MAX_CONTENT_LENGTH ]]; then
+        processed_content="$content"
+    else
+        # Find the position of the keyword (case-insensitive)
+        keyword_lower=$(echo "$KEYWORD" | tr '[:upper:]' '[:lower:]')
+        content_lower=$(echo "$content" | tr '[:upper:]' '[:lower:]')
+        pos=$(echo "$content_lower" | grep -b -o "$keyword_lower" | head -1 | cut -d: -f1 2>/dev/null)
+
+        if [[ -n "$pos" && "$pos" -ge 0 ]]; then
+            start=$((pos - MAX_CONTENT_LENGTH/2))
+            [[ $start -lt 0 ]] && start=0
+            end=$((start + MAX_CONTENT_LENGTH))
+
+            prefix=""
+            [[ $start -gt 0 ]] && prefix="[...] "
+            suffix=""
+            [[ $end -lt ${#content} ]] && suffix=" [...]"
+
+            processed_content="${prefix}${content:$start:$((MAX_CONTENT_LENGTH - ${#prefix} - ${#suffix}))}${suffix}"
+        else
+            processed_content="${content:0:$((MAX_CONTENT_LENGTH - 4))} ..."
+        fi
+
+        if [[ "$is_minified_val" == true ]]; then
+            processed_content="[MINIFIED] $processed_content"
+        fi
+    fi
+
+    # Calculate score
     score=1
-    
-    # Exact case match
-    [[ "$content" =~ $KEYWORD ]] && ((score += WEIGHTS[exact_match]))
-    
-    # In variable assignment (e.g., exposeTranslations =)
-    if [[ "$content" =~ $KEYWORD[[:space:]]*=[[:space:]]* ]]; then
-        ((score += WEIGHTS[variable_assign]))
+    [[ "$content" =~ $KEYWORD ]] && ((score += 10))
+    [[ "$is_minified_val" == true ]] && ((score -= 3))
+
+    # CSS/HTML specific boosts
+    if [[ "$file" =~ \.(css|scss|less)$ ]]; then
+        if [[ "$content" =~ \.$KEYWORD ]] || [[ "$content" =~ \#$KEYWORD ]]; then
+            ((score += 15))
+        fi
     fi
-    
-    # In function definition
-    if [[ "$content" =~ (function|def|const|let|var)[[:space:]]+$KEYWORD ]]; then
-        ((score += WEIGHTS[function_def]))
-    fi
-    
-    # In comment
-    if [[ "$content" =~ ^[[:space:]]*(\/\/|#|\/\*|\*)[[:space:]]*.*$KEYWORD ]]; then
-        ((score += WEIGHTS[comment]))
-    fi
-    
-    # Configuration value
-    if [[ "$content" =~ $KEYWORD[[:space:]]*:[[:space:]]*(true|false|[0-9]) ]]; then
-        ((score += WEIGHTS[config_value]))
-    fi
-    
-    # Documentation string
-    if [[ "$file" =~ \.md$ ]] || [[ "$content" =~ \`$KEYWORD\` ]]; then
-        ((score += WEIGHTS[doc_string]))
-    fi
-    
-    # Get context (2 lines before and after) - simplified to avoid sed issues
-    context=""
-    if [[ -f "$file" ]]; then
-        # Use awk for safe context extraction
-        context=$(awk -v line="$line_num" -v before=2 -v after=2 '
-            NR >= line-before && NR <= line+after {
-                # Escape for JSON
-                gsub(/"/, "\\\"", $0);
-                gsub(/\\/, "\\\\", $0);
-                gsub(/\t/, "\\t", $0);
-                gsub(/\n/, "\\n", $0);
-                gsub(/\r/, "\\r", $0);
-                if (NR == line) {
-                    printf "[MATCH] %s", $0;
-                } else {
-                    printf "%s", $0;
-                }
-                if (NR < line+after) printf "\\n";
-            }' "$file" 2>/dev/null)
-    fi
-    
-    # File importance weighting (integer only)
-    file_multiplier=10  # Base multiplier (for integer math)
-    [[ "$file" =~ (config|local|settings)\. ]] && file_multiplier=20  # 2.0
-    [[ "$file" =~ \.md$ ]] && file_multiplier=8  # 0.8
-    
-    final_score=$(( (score * file_multiplier) / 10 ))
-    
-    # Determine match type
-    match_type="tertiary"
-    [[ $score -ge 15 ]] && match_type="primary"
-    [[ $score -ge 10 && $score -lt 15 ]] && match_type="secondary"
-    
-    # JSON output
+
+    # Escape for JSON (avoid function call)
+    escaped_file=$(echo "$file" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\n/\\n/g' -e 's/\r/\\r/g')
+    escaped_content=$(echo "$processed_content" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\t/\\t/g' -e 's/\n/\\n/g' -e 's/\r/\\r/g')
+
+    # Output
     if [[ "$first" == "true" ]]; then
         first=false
     else
         echo ","
     fi
-    
-    cat <<EOF
-  {
-    "file": "$(echo "$file" | sed 's/"/\\"/g; s/\\/\\\\/g')",
-    "line": $line_num,
-    "score": $final_score,
-    "match_type": "$match_type",
-    "context": "$context",
-    "content": "$(echo "$content" | sed 's/"/\\"/g; s/\\/\\\\/g; s/\t/\\t/g')"
-  }
-EOF
-done
 
-echo "]"
+    printf '  {"file": "%s", "line": %d, "score": %d, "minified": %s, "content": "%s"}' \
+           "$escaped_file" \
+           "$line_num" \
+           "$score" \
+           "$([[ "$is_minified_val" == true ]] && echo true || echo false)" \
+           "$escaped_content"
+
+done < <(grep -r -n -i \
+    --exclude-dir=.git --exclude-dir=node_modules \
+    --exclude-dir=__pycache__ --exclude-dir=dist \
+    --include="*.js" --include="*.ts" --include="*.py" \
+    --include="*.java" --include="*.go" --include="*.rs" \
+    --include="*.md" --include="*.txt" --include="*.json" \
+    --include="*.yml" --include="*.yaml" --include="*.xml" \
+    --include="*.css" --include="*.scss" --include="*.less" \
+    --include="*.html" --include="*.vue" --include="*.jsx" \
+    --include="*.php" --include="*.rb" \
+    -- "$KEYWORD" "$SEARCH_ROOT" 2>/dev/null)
+
+echo -e "\n]"
