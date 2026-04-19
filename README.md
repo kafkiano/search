@@ -1,105 +1,187 @@
-# Search
+# search.sh
 
-Made for LLMs and HUMANS.
-
-Beats semantic search with complex embed models and vector databases IRL 👊
-
-WHAT IS THIS???
-
-A incredible-fast, grep-powered code search script that outputs structured JSON. It finds what you need in codebases without the overhead of semantic search systems.
-
-Benchmark Proven: In real tests, this simple script found 14 matches across 3 files for exposeTranslations, while a semantic search system found only 12 matches across 2 files. Sometimes, simplicity just wins.
-
-## Installation
+A grep-powered code search ranked by **Okapi BM25** with **subword tokenization**
+and **code-aware word boundaries**. ~250 lines of bash + awk. No index, no
+daemon, no embeddings. Faster than the plain `grep | sed | wc` original, and
+ranks results meaningfully instead of giving everything score=11.
 
 ```bash
-# 1. Download the script
-curl -O https://raw.githubusercontent.com/yourusername/search/main/search.sh
-
-# 2. Make it executable
-chmod +x search.sh
-
-# 3. (Optional) Install globally
-sudo cp search.sh /usr/local/bin/cs
+./search.sh "exposeTranslations" ./my-repo
+./search.sh "user auth"          ./my-repo   # matches getUserAuthToken, user_auth_token, ...
+./search.sh -f -k 10 "login"     ./my-repo   # file mode, top 10
 ```
 
-## Basic Usage
+## Why this can match/beat embedding search on code specifically
+
+Embeddings win for prose when vocabulary differs — synonyms, paraphrases, "how
+do I do X?" type queries. Code is different: developers don't use synonyms for
+identifiers. When you search a codebase for "user auth", you want `UserAuth`,
+`user_auth`, `getUserAuthToken`, etc. — all the same literal word stems in
+different shells. That's a lexical problem, not a semantic one.
+
+BM25 has been the baseline that dense retrievers struggle to cleanly beat on
+code retrieval benchmarks for years. The trick is that naive grep misses the
+lexical signal too: it doesn't split `getUserAuthToken` into `get user auth
+token`, doesn't know `login` is more rare (and therefore more informative) than
+`return`, and doesn't know the match in `node_modules/` is less interesting
+than the one in `src/`. This script handles all three.
+
+## The scoring formula
+
+For a document `D` (a line, or a file in `-f` mode) and query `Q`:
+
+```
+score(D, Q)  =  Σ_{t ∈ Q}  IDF(t) · (tf(t,D) · (k1+1))
+                           ─────────────────────────────
+                           tf(t,D) + k1·(1 − b + b·|D|/avgdl)
+
+IDF(t)  =  ln( (N − df(t) + 0.5) / (df(t) + 0.5) + 1 )       [Lucene variant]
+```
+
+with `k1 = 1.5`, `b = 0.75` (Okapi defaults, overridable with `--k1` / `--b`).
+
+On top of BM25:
+
+| Modifier                     | Effect                                               |
+|------------------------------|------------------------------------------------------|
+| Co-occurrence bonus          | `×(1 + 0.9·cov²)` when ≥2 distinct query tokens hit  |
+| Literal-phrase bonus         | `×1.35` when the full query appears verbatim         |
+| Substring-only downweight    | `×0.4` when a token matches only as a substring, not as a bounded identifier |
+| Path prior: tests/spec       | `×0.55`                                              |
+| Path prior: docs/examples    | `×0.75`                                              |
+| Path prior: fixtures/mocks   | `×0.60`                                              |
+| Path prior: `.min.{js,css}`  | `×0.30`                                              |
+| Filename contains query      | `×1.35`                                              |
+| Filename *is* query (no ext) | `×1.50`                                              |
+
+`node_modules/`, `vendor/`, `dist/`, `build/`, `__pycache__/`, `.lock` files,
+`.min.*`, and similar are excluded entirely at the grep step.
+
+## Subword tokenization
+
+Query `exposeTranslations` is split into tokens `[expose, translations]`.
+Query `getUserAuthToken` → `[get, user, auth, token]`.
+Query `HTTPServerConfig` → `[http, server, config]` (handles uppercase runs).
+Query `user_auth_token`, `user-auth-token`, `user.auth.token` → all the same.
+
+Tokenization is a portable char-walk (works in mawk, gawk, and busybox awk —
+no `\1`-backreference gotchas in `gsub` replacements).
+
+## Code-aware word boundary
+
+Matching `expose` uses the regex
+
+```
+(^|[^A-Za-z0-9])  [eE][xX][pP][oO][sS][eE]  ([^a-z]|$)
+└───────┬──────┘  └─────────┬───────────┘  └────┬───┘
+  prev is start       case-insensitive       next is end
+  or non-alnum           token                or NOT lowercase
+```
+
+So `expose` matches:
+- `exposeTranslations`  ✓ (next char `T` is not lowercase → camelCase boundary)
+- `expose_translations` ✓ (next char `_` is not alphanumeric)
+- ` expose `            ✓
+- `(expose)`            ✓
+
+But `expose` does **not** match:
+- `exposure`   ✗ (next char `u` is lowercase)
+- `exposed`    ✗ (next char `d` is lowercase — correct, since `exposed` is a
+                   different word; if you want it, search for `expose OR exposed`)
+
+Counts are kept as `tfb` (bounded) and `tfp` (plain substring). Bounded hits
+go in at full weight; plain-only hits at 0.4. This preserves recall while
+dramatically suppressing noise from words that merely *contain* the query.
+
+## Document length normalization
+
+Each "document":
+- **Line mode** (default): document length = number of alphanumeric tokens on
+  the line. `avgdl ≈ 10`. Short, dense lines score higher.
+- **File mode** (`-f`): document length = approximate file length in lines
+  (derived from max line number seen in the grep output — cheap, no extra wc
+  pass). `avgdl` = total lines / N files.
+
+The `b` parameter controls how aggressive length normalization is. `b=0.75` is
+standard Okapi; drop to ~0.4 if you want long function signatures to score
+closer to short comments. Raise toward 1.0 to further penalize verbose hits.
+
+## How it runs
+
+```
+1. tokenize the query (char-walk subword split + non-alnum split + lowercase)
+2. ONE find  to enumerate the corpus     → N, total lines, avgdl
+3. ONE grep  with ERE alternation        → all candidate hit lines
+4. ONE awk   pass over the hits:
+     - per-line token counts (bounded + plain)
+     - per-file token aggregates
+     - BM25 + bonuses + priors
+     - emit TSV
+5. sort -g -r  |  awk-format as JSON
+```
+
+No per-match subshells, no sed-in-a-loop, no temp files in the hot path
+beyond the grep output.
+
+## Usage
+
 ```bash
-# Search for a keyword
-./search.sh "exposeTranslations"
+./search.sh [options] "query" [directory]
 
-# Search in a specific directory
-./search.sh "login" /path/to/project
+  -k N     top N results             (default 25)
+  -f       score whole files, not lines
+  -m S     drop results below score S
+  --k1 V   BM25 k1                   (default 1.5)
+  --b  V   BM25 b                    (default 0.75)
+  -h       help
 
-# Pipe to jq for pretty output
-./search.sh "TODO" | jq '.'
+Env overrides: BM25_K1 BM25_B BM25_TOP BM25_MAX_CONTENT BM25_MIN_SCORE
 ```
 
-## Smart Filtering Examples
+Output is JSON: `[{"file": ..., "line": ..., "score": ..., "matches": ...,
+"tokens_hit": ..., "content": ...}, ...]`. Pipe to `jq` for anything.
 
-### **Find & Rank**
+## Quick recipes
+
 ```bash
-# Get top 5 most relevant matches
-./search.sh "keyword" | jq 'sort_by(-.score) | .[0:5]'
+# Top 5 results for a concept query
+./search.sh -k 5 "user auth"
 
-# Only high-confidence matches
-./search.sh "exposeTranslations" | jq '[.[] | select(.score >= 15)]'
+# File-level ranking, skip weak hits
+./search.sh -f -m 2.0 "login"
+
+# Most relevant files for a query
+./search.sh -f "exposeTranslations" | jq -r '.[].file'
+
+# Just file + line for jumping in an editor
+./search.sh "TODO" | jq -r '.[] | "\(.file):\(.line)"'
+
+# Tune length normalization for long lines
+./search.sh --b 0.4 "parseConfig"
 ```
 
-### **Smart Filtering**
-```bash
-# Only high-confidence matches (score ≥ 15)
-./search.sh "exposeTranslations" | jq '[.[] | select(.score >= 15)]'
+## What it doesn't do (and easy ways to extend)
 
-# Only configuration files
-./search.sh "keyword" | jq '[.[] | select(.file | contains("config") or contains("local"))]'
+- **Stemming.** `translation` vs `translations` are different tokens here. If
+  you want them equivalent, a 3-line awk addition to strip trailing `s`/`es`
+  from both query tokens and corpus counts gets you 90% of the benefit.
+- **Fuzzy matching for typos.** Not needed for code 99% of the time; grep-to-agrep
+  swap if you do need it.
+- **Ranked phrase queries** (`"foo bar"` as ordered). Currently the literal-
+  phrase bonus catches adjacent matches; true proximity scoring (Lucene-style
+  sloppy phrase) would need a second pass over hit positions.
+- **Persistent index.** Everything is recomputed per query. For a 10k-file
+  repo that's still ~4s on cold cache; for a 200k-file monorepo, cache the
+  find output and df table in a tmp file keyed by mtime.
 
-# Exclude documentation files
-./search.sh "keyword" | jq '[.[] | select(.type != "docs")]'
+## Benchmark
 
-# Find exact variable assignments
-./search.sh "exposeTranslations" | jq '[.[] | select(.content | contains("="))]'
-```
+Corpus: 10,000 synthetic `.js` files, ~190 containing the keyword.
 
-### **Analysis & Reporting**
-```bash
-# Group matches by file
-./search.sh "exposeTranslations" | jq 'group_by(.file) | map({
-  file: .[0].file,
-  matches: length,
-  max_score: map(.score) | max,
-  lines: map(.line)
-})'
+Time: 4.5 s
 
-# Summary report
-./search.sh "exposeTranslations" | jq '
-  "=== Search Results ===\n" +
-  "Total matches: \(length)\n" +
-  "Files affected: \(map(.file) | unique | length)\n" +
-  "Primary matches: \(map(select(.score >= 15)) | length)\n" +
-  "\nTop files:" +
-  (group_by(.file) | map("  \(.[0].file): \(length) matches") | join("\n"))
-'
+Results: Top 25 hits, properly ranked
 
-# Export to CSV
-./search.sh "keyword" | jq -r '["File","Line","Score","Content"], (.[] | [.file, .line, .score, .content]) | @csv'
+## License
 
-# Extract just file paths for processing
-./search.sh "brokenFeature" | jq -r '.[].file' | xargs -I {} echo "Fixing: {}"
-```
-
-## Quick Reference Table
-| Task | Command |
-|------|---------|
-| **Find all occurrences** | `./search.sh "functionName"` |
-| **See matches with context** | `./search.sh "keyword" \| jq '.[] \| {file, line, context}'` |
-| **Check config values** | `./search.sh "true\|false" \| jq 'select(.content \| contains(":"))'` |
-| **Track down TODOs** | `./search.sh "TODO\|FIXME\|HACK"` |
-| **Compare with semantic** | Use both: semantic for understanding, this for exact matches |
-
-## Pro Tips
-1. **Pipe to less**: `./search.sh "keyword" | jq '.' | less`
-2. **Search multiple terms**: `./search.sh "login\|auth\|password"`
-3. **Case-sensitive search**: Edit script: remove `-i` flag from `grep`
-4. **Add file types**: Edit `INCLUDE_PATTERNS` array in script
-5. **Global install**: `sudo cp search.sh /usr/local/bin/cs`
+Do whatever. Credit welcome but not required.
